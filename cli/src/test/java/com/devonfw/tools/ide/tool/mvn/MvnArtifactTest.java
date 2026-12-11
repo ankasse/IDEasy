@@ -3,6 +3,8 @@ package com.devonfw.tools.ide.tool.mvn;
 import org.assertj.core.api.Assertions;
 import org.junit.jupiter.api.Test;
 
+import com.devonfw.tools.ide.version.VersionParseMode;
+
 /**
  * Test of {@link MvnArtifact}.
  */
@@ -59,7 +61,8 @@ class MvnArtifactTest extends Assertions {
         "com/devonfw/tools/IDEasy/ide-cli/2025.01.003-beta-SNAPSHOT/ide-cli-2025.01.003-beta-20250130.023001-3-windows-x64.tar.gz");
     assertThat(artifact).hasToString("com.devonfw.tools.IDEasy:ide-cli:2025.01.003-beta-20250130.023001-3:tar.gz:windows-x64");
     assertThat(artifact.getDownloadUrl()).isEqualTo(
-        "https://central.sonatype.com/repository/maven-snapshots/com/devonfw/tools/IDEasy/ide-cli/2025.01.003-beta-SNAPSHOT/ide-cli-2025.01.003-beta-20250130.023001-3-windows-x64.tar.gz");
+        "https://central.sonatype.com/repository/maven-snapshots/com/devonfw/tools/IDEasy/ide-cli/2025.01.003-beta-SNAPSHOT/"
+            + "ide-cli-2025.01.003-beta-20250130.023001-3-windows-x64.tar.gz");
     assertThat(artifact.getKey()).isEqualTo(artifact.toString());
     assertThat(artifact).isEqualTo(equal);
     assertThat(artifact.hashCode()).isEqualTo(equal.hashCode());
@@ -78,7 +81,7 @@ class MvnArtifactTest extends Assertions {
     String type = "xml";
     // act
     MvnArtifact artifact = new MvnArtifact(groupId, artifactId, version).withMavenMetadata();
-    MvnArtifact equal = new MvnArtifact(groupId, artifactId, version, type, "", MvnArtifact.MAVEN_METADATA_XML);
+    MvnArtifact equal = new MvnArtifact(groupId, artifactId, version, type, "", VersionParseMode.DEFAULT, MvnArtifact.MAVEN_METADATA_XML);
     // assert
     assertThat(artifact.getGroupId()).isEqualTo(groupId);
     assertThat(artifact.getArtifactId()).isEqualTo(artifactId);
@@ -107,7 +110,7 @@ class MvnArtifactTest extends Assertions {
     String type = "xml";
     // act
     MvnArtifact artifact = new MvnArtifact(groupId, artifactId, version).withMavenMetadata();
-    MvnArtifact equal = new MvnArtifact(groupId, artifactId, version, type, "", MvnArtifact.MAVEN_METADATA_XML);
+    MvnArtifact equal = new MvnArtifact(groupId, artifactId, version, type, "", VersionParseMode.DEFAULT, MvnArtifact.MAVEN_METADATA_XML);
     // assert
     assertThat(artifact.getGroupId()).isEqualTo(groupId);
     assertThat(artifact.getArtifactId()).isEqualTo(artifactId);

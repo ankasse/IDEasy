@@ -1,8 +1,6 @@
 package com.devonfw.tools.ide.tool.npm;
 
-import java.util.ArrayList;
 import java.util.List;
-import java.util.Set;
 
 import com.devonfw.tools.ide.context.IdeContext;
 import com.devonfw.tools.ide.json.JsonMapping;
@@ -47,12 +45,12 @@ public class NpmRepository extends ArtifactToolRepository<NpmArtifact, NpmArtifa
   @Override
   protected NpmArtifact resolveArtifact(String tool, String edition, VersionIdentifier version, AbstractToolCommandlet toolCommandlet) {
 
-    if (toolCommandlet instanceof NodeBasedCommandlet nodeBasedCommandlet) {
+    if (toolCommandlet instanceof NodeBasedCommandlet<?> nodeBasedCommandlet) {
       String name = nodeBasedCommandlet.getPackageName();
       if (version == null) {
         version = VersionIdentifier.LATEST;
       }
-      return new NpmArtifact(name, version.toString());
+      return new NpmArtifact(name, version.toString(), toolCommandlet.getVersionParseMode());
     }
     throw new UnsupportedOperationException("Tool '" + tool + "' is not supported by npm repository.");
   }
@@ -64,12 +62,7 @@ public class NpmRepository extends ArtifactToolRepository<NpmArtifact, NpmArtifa
     String json = this.context.getFileAccess().download(url);
     try {
       NpmJs npmJs = MAPPER.readValue(json, NpmJs.class);
-      Set<String> versionSet = npmJs.versions().getVersionMap().keySet();
-      List<VersionIdentifier> versions = new ArrayList<>(versionSet.size());
-      for (String version : versionSet) {
-        versions.add(VersionIdentifier.of(version));
-      }
-      return versions;
+      return parseVersions(npmJs.versions().getVersionMap().keySet(), artifact);
     } catch (JsonProcessingException e) {
       throw new RuntimeException("Failed to process JSON from " + url, e);
     }
