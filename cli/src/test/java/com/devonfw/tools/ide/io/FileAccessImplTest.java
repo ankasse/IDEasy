@@ -3,6 +3,7 @@ package com.devonfw.tools.ide.io;
 import static com.devonfw.tools.ide.io.FileAccessImpl.generatePermissionString;
 
 import java.io.IOException;
+import java.io.OutputStream;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.NoSuchFileException;
@@ -275,6 +276,44 @@ class FileAccessImplTest extends AbstractIdeContextTest {
 
     assertThat(frameworkLink).hasContent("binary");
     assertThat(frameworkLink.toRealPath()).isEqualTo(realPath(versionA.resolve("Electron Framework")));
+  }
+
+  /**
+   * Tests that {@link FileAccessImpl#extractDmg(Path, Path)} preserves application bundle symbolic links. Disabled on Windows, where DMG extraction is not
+   * supported.
+   *
+   * @param tempDir the temporary directory.
+   * @throws IOException on test setup failure.
+   */
+  @Test
+  @DisabledOnOs(OS.WINDOWS)
+  void testExtractDmgPreservesSymbolicLinks(@TempDir Path tempDir) throws IOException {
+
+    // arrange
+    WindowsSymlinkTestHelper.assumeSymlinksSupported();
+    IdeTestContext context = newContext(tempDir);
+    context.setIdeHome(tempDir);
+    context.setSystemInfo(SystemInfoMock.MAC_X64);
+    ProcessContext processContext = Mockito.mock(ProcessContext.class, Mockito.RETURNS_SELF);
+    context.setProcessContext(processContext);
+    Path appPath = tempDir.resolve(IdeContext.FOLDER_UPDATES).resolve(IdeContext.FOLDER_VOLUME).resolve("MyApp.app");
+    Path versions = appPath.resolve("Contents/Frameworks/My.framework/Versions");
+    Path sourceFile = versions.resolve("A/My");
+    Files.createDirectories(sourceFile.getParent());
+    Files.writeString(sourceFile, "x".repeat(1024));
+    context.getFileAccess().makeExecutable(sourceFile);
+    Files.createSymbolicLink(versions.resolve("Current"), Path.of("A"));
+    Path target = tempDir.resolve("target");
+
+    // act
+    context.getFileAccess().extractDmg(tempDir.resolve("MyApp.dmg"), target);
+
+    // assert
+    Path copiedLink = target.resolve("MyApp.app/Contents/Frameworks/My.framework/Versions/Current");
+    assertThat(copiedLink).isSymbolicLink();
+    assertThat(Files.readSymbolicLink(copiedLink)).isEqualTo(Path.of("A"));
+    assertThat(copiedLink.resolve("My")).hasSameTextualContentAs(sourceFile);
+    assertThat(copiedLink.resolve("My")).isExecutable();
   }
 
   private void createDirs(FileAccess fileAccess, Path dir) {
@@ -804,6 +843,42 @@ class FileAccessImplTest extends AbstractIdeContextTest {
   }
 
   /**
+   * Test of {@link FileAccessImpl#compress(Path, java.io.OutputStream, String)} / {@link FileAccessImpl#extractZip(Path, Path)} with a full
+   * compress → extract round-trip, checking that the executable bit survives on Unix.
+   * <p>
+   * This is the regression guard for the runtime zip path used when a tool archive is served by the mock repository: previously the executable bit was
+   * silently dropped for zip entries (unlike tar entries), so on Linux/Mac the extracted launcher (e.g. {@code bin/dart}) would no longer be executable.
+   */
+  @Test
+  @DisabledOnOs(OS.WINDOWS)
+  void testCompressAndExtractZipPreservesExecutableBit(@TempDir Path tempDir) throws IOException {
+
+    // arrange
+    IdeTestContext context = new IdeTestContext();
+    FileAccess fileAccess = new FileAccessImpl(context);
+    Path srcDir = tempDir.resolve("sdk");
+    fileAccess.mkdirs(srcDir);
+    Path exe = srcDir.resolve("launcher");
+    Path plain = srcDir.resolve("data.txt");
+    Files.writeString(exe, "executable content");
+    Files.writeString(plain, "plain content");
+    Files.setPosixFilePermissions(exe, PosixFilePermissions.fromString("rwxr-xr-x"));
+    Files.setPosixFilePermissions(plain, PosixFilePermissions.fromString("rw-r--r--"));
+
+    // act - compress the directory to a zip and extract it again
+    Path zipFile = tempDir.resolve("sdk.zip");
+    try (OutputStream out = Files.newOutputStream(zipFile)) {
+      fileAccess.compress(srcDir, out, "sdk.zip");
+    }
+    Path targetDir = tempDir.resolve("extracted");
+    fileAccess.extractZip(zipFile, targetDir);
+
+    // assert - the executable bit must survive the round-trip, while the plain file stays non-executable
+    assertPosixFilePermissions(targetDir.resolve("launcher"), "rwxr-xr-x");
+    assertPosixFilePermissions(targetDir.resolve("data.txt"), "rw-r--r--");
+  }
+
+  /**
    * Test of {@link FileAccessImpl#extractDmg(Path, Path)} with a progress bar for copying the mounted app.
    */
   @Test
@@ -1328,6 +1403,83 @@ class FileAccessImplTest extends AbstractIdeContextTest {
 
     // assert
     assertThat(count).isEqualTo(Path.of("").toAbsolutePath().getNameCount() + 2);
+  }
+
+  /**
+   * Regression test for <a href="https://github.com/devonfw/IDEasy/issues/2850">#2850</a>: when a project to be backed up
+   * is located directly below {@code IDE_ROOT} and {@code IDE_ROOT} is one level below a file system root (e.g.
+   * {@code C:\projects\test-ideasy} on Windows), {@link FileAccessImpl#backup} calls
+   * {@code appendParentPath(backupPath, source.getParent(), 2)}. The recursion reaches the file system root while
+   * {@code max > 0}, and a root path has no file name, so the old implementation threw a {@link NullPointerException}
+   * when resolving {@code parent.getFileName()} ({@code null}).
+   */
+  @Test
+  void testAppendParentPathWhenParentReachesFileSystemRoot() {
+    // arrange - mirror the exact arguments of FileAccessImpl#backup: the source is two levels below the file system root
+    Path root = Path.of("").toAbsolutePath().getRoot();
+    Path source = root.resolve("projects").resolve("test-ideasy");
+    Path parent = source.getParent(); // this is what backup() passes as fileOrFolder.getParent()
+    Path backupBase = root.resolve(IdeContext.FOLDER_BACKUPS).resolve("2026-01-01").resolve("12-00-00_test-ideasy");
+
+    // act - before the fix this threw a NullPointerException as the recursion resolved the (null) file name of the root
+    Path result = FileAccessImpl.appendParentPath(backupBase, parent, 2);
+
+    // assert - it returns a valid path that preserved the source's parent directory name
+    assertThat(result).isNotNull();
+    assertThat(result.endsWith(Path.of("projects"))).isTrue();
+  }
+
+  @Test
+  void testAppendParentPathWithNullParentAndMax() {
+    Path path = Path.of("backups").resolve("test");
+    assertThat(FileAccessImpl.appendParentPath(path, null, 2)).isEqualTo(path);
+    assertThat(FileAccessImpl.appendParentPath(path, Path.of("a").resolve("b"), 0)).isEqualTo(path);
+  }
+
+  /**
+   * End-to-end test of {@link FileAccessImpl#backup} as performed by the {@code create} commandlet: the existing (non-empty) project
+   * is moved to a valid backup directory, its directory structure and file content are preserved. Note that the {@code @TempDir}
+   * is located far below the file system root, so the two parent names of {@code appendParentPath} are exhausted before a root
+   * is reached - the NPE path of <a href="https://github.com/devonfw/IDEasy/issues/2850">#2850</a> is specifically covered by
+   * {@link #testAppendParentPathWhenParentReachesFileSystemRoot()}.
+   */
+  @Test
+  void testBackupMovesExistingProjectPreservingStructureAndContent(@TempDir Path tempDir) {
+    // arrange - an existing project with a nested settings file, located where a real project would be
+    IdeTestContext context = new IdeTestContext();
+    context.setIdeHome(tempDir);
+    FileAccess fileAccess = context.getFileAccess();
+    Path project = tempDir.resolve("projects").resolve("test-ideasy");
+    fileAccess.mkdirs(project.resolve("settings"));
+    fileAccess.writeFileContent("some content", project.resolve("settings/ide.properties"));
+
+    // act
+    Path backup = fileAccess.backup(project);
+
+    // assert - the project was moved out of its original location and is available in the backup with structure and content
+    assertThat(project).doesNotExist();
+    assertThat(backup).exists();
+    assertThat(backup.getFileName().toString()).isEqualTo("test-ideasy");
+    assertThat(backup.resolve("settings/ide.properties")).exists();
+    assertThat(backup.resolve("settings/ide.properties")).hasContent("some content");
+    assertThat(context).logAtInfo().hasMessageContaining("Creating backup by moving");
+  }
+
+  /**
+   * A backup of a non-existent path is a no-op that returns the given path unchanged.
+   */
+  @Test
+  void testBackupOfNonExistentPathIsNoOp(@TempDir Path tempDir) {
+    IdeTestContext context = new IdeTestContext();
+    context.setIdeHome(tempDir);
+    Path project = tempDir.resolve("does-not-exist");
+
+    // act
+    Path result = context.getFileAccess().backup(project);
+
+    // assert
+    assertThat(result).isEqualTo(project);
+    assertThat(tempDir.resolve(IdeContext.FOLDER_BACKUPS)).doesNotExist();
   }
 
 }

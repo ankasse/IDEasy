@@ -23,7 +23,9 @@ import com.devonfw.tools.ide.process.ProcessErrorHandling;
 import com.devonfw.tools.ide.process.ProcessMode;
 import com.devonfw.tools.ide.process.ProcessResult;
 import com.devonfw.tools.ide.step.Step;
+import com.devonfw.tools.ide.tool.AbstractToolCommandlet;
 import com.devonfw.tools.ide.tool.BuildTool;
+import com.devonfw.tools.ide.tool.BuildToolHelper;
 import com.devonfw.tools.ide.tool.ToolInstallRequest;
 import com.devonfw.tools.ide.variable.IdeVariables;
 import com.devonfw.tools.ide.variable.VariableSyntax;
@@ -85,7 +87,7 @@ public class Mvn extends MavenCommandlet implements BuildTool {
   @Override
   protected void configureToolBinary(ProcessContext pc, ProcessMode processMode) {
     Path mvn = Path.of(getBinaryName());
-    Path wrapper = findWrapper(MVN_WRAPPER_FILENAME);
+    Path wrapper = BuildToolHelper.findWrapper(this, this.context.getCwd(), MVN_WRAPPER_FILENAME);
     pc.executable(Objects.requireNonNullElse(wrapper, mvn));
   }
 
@@ -185,9 +187,13 @@ public class Mvn extends MavenCommandlet implements BuildTool {
 
   private String retrievePassword(String option, String input) {
 
-    ProcessResult result = runTool(this.context.newProcess(), ProcessMode.DEFAULT_CAPTURE, List.of(option, input,
-        getSettingsSecurityProperty()));
-
+    ProcessResult result;
+    if (option.equals("--encrypt-master-password")) {
+      result = runTool(this.context.newProcess(), ProcessMode.DEFAULT_CAPTURE, List.of(option, input));
+    } else {
+      result = runTool(this.context.newProcess(), ProcessMode.DEFAULT_CAPTURE, List.of(option, input,
+          getSettingsSecurityProperty()));
+    }
     return result.getSingleOutput(null);
   }
 
@@ -266,20 +272,20 @@ public class Mvn extends MavenCommandlet implements BuildTool {
   }
 
   /**
-   * @return the {@link Path} pointing to the maven configuration directory (where "settings.xml" or "settings-security.xml" are located). This method provides
-   *     the same behavior as the original IdeContext.getMavenConfigurationFolder() method.
+   * @return the {@link Path} pointing to the maven configuration directory (where "settings.xml" or "settings-security.xml" are located).
+   *     The resolution is layout-based and not gated on the folder already existing, so it returns {@code conf/mvn} (or an existing legacy
+   *     {@code conf/.m2}) by project layout (which may not exist yet) or {@code USER_HOME/.m2} outside of an IDEasy project.
    */
   public Path getMavenConfigurationFolder() {
+
     Path confPath = this.context.getConfPath();
-    if (confPath != null) {
-      Path mvnConfigFolder = resolveMavenConfFolder(true);
-      // Only return the path if the directory actually exists
-      if (Files.isDirectory(mvnConfigFolder)) {
-        return mvnConfigFolder;
-      }
+    // fallback to USER_HOME/.m2 folder if called outside an IDEasy project (i.e. without an IDE_HOME)
+    if (confPath == null) {
+      return this.context.getUserHome().resolve(MVN_CONFIG_LEGACY_FOLDER);
     }
-    // fallback to USER_HOME/.m2 folder
-    return this.context.getUserHome().resolve(MVN_CONFIG_LEGACY_FOLDER);
+    // resolve by layout (independent of whether the folder already exists, "legacy" = false prefers the new "conf/mvn" folder) so that M2_REPO is consistent
+    // from the very start of an "ide create" / "ide update" run, before the maven tool installation populates the configuration folder
+    return resolveMavenConfFolder(false);
   }
 
   /**
@@ -350,7 +356,7 @@ public class Mvn extends MavenCommandlet implements BuildTool {
     if (Files.exists(buildDescriptor)) {
       return buildDescriptor;
     }
-    return super.findBuildDescriptor(directory);
+    return null;
   }
 
   @Override
@@ -360,7 +366,7 @@ public class Mvn extends MavenCommandlet implements BuildTool {
     String content = this.context.getFileAccess().readFileContent(mavenConfig);
     for (String token : content.split("\\s+")) {
       if (token.startsWith(REVISION_FLAG)) {
-        return VersionIdentifier.of(token.substring(REVISION_FLAG.length()));
+        return VersionIdentifier.ofRequired(token.substring(REVISION_FLAG.length()));
       }
     }
     throw new CliException("Could not find '" + REVISION_FLAG + "' in " + mavenConfig);

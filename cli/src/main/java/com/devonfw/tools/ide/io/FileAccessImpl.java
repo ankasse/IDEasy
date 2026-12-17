@@ -54,6 +54,7 @@ import org.apache.commons.compress.archivers.zip.ZipFile;
 import org.apache.commons.compress.compressors.bzip2.BZip2CompressorOutputStream;
 import org.apache.commons.compress.compressors.gzip.GzipCompressorOutputStream;
 import org.apache.commons.compress.compressors.gzip.GzipParameters;
+import org.apache.commons.compress.compressors.xz.XZCompressorOutputStream;
 import org.apache.commons.io.IOUtils;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -65,6 +66,7 @@ import com.devonfw.tools.ide.io.ini.IniFile;
 import com.devonfw.tools.ide.io.ini.IniSection;
 import com.devonfw.tools.ide.os.SystemInfoImpl;
 import com.devonfw.tools.ide.process.ProcessContext;
+import com.devonfw.tools.ide.process.ProcessErrorHandling;
 import com.devonfw.tools.ide.process.ProcessMode;
 import com.devonfw.tools.ide.process.ProcessResult;
 import com.devonfw.tools.ide.util.DateTimeUtil;
@@ -198,13 +200,18 @@ public class FileAccessImpl extends HttpDownloader implements FileAccess {
 
   private void copyWithProgressBar(Path source, Path target, FileCopyMode mode) {
 
+    copyWithProgressBar(source, target, mode, false);
+  }
+
+  private void copyWithProgressBar(Path source, Path target, FileCopyMode mode, boolean preserveSymbolicLinks) {
+
     long size = getFileSize(source);
     if (size < 100_000) {
-      copy(source, target, mode);
+      copy(source, target, mode, PathCopyListener.NONE, null, preserveSymbolicLinks);
       return;
     }
     try (IdeProgressBar pb = this.context.newProgressbarForCopying(size)) {
-      copy(source, target, mode, PathCopyListener.NONE, pb);
+      copy(source, target, mode, PathCopyListener.NONE, pb, preserveSymbolicLinks);
     }
   }
 
@@ -327,9 +334,24 @@ public class FileAccessImpl extends HttpDownloader implements FileAccess {
     return fileOrFolder;
   }
 
-  private static Path appendParentPath(Path path, Path parent, int max) {
+  /**
+   * Appends up to <code>max</code> parent directory names of the given <code>parent</code> path to the given
+   * <code>path</code> (innermost first), so the resulting path mirrors the directory structure of the source.
+   *
+   * @param path the path to append to
+   * @param parent the parent path whose directory names shall be appended
+   * @param max the maximum number of directory names to append
+   * @return the given <code>path</code> extended by up to <code>max</code> parent directory names
+   */
+  // package-private so it can be tested directly
+  static Path appendParentPath(Path path, Path parent, int max) {
 
     if ((parent == null) || (max <= 0)) {
+      return path;
+    }
+    // a root path (e.g. 'C:\' on Windows or '/' on POSIX) has no file name - stop there instead of resolving a
+    // null name which would throw a NullPointerException
+    if (parent.getFileName() == null) {
       return path;
     }
     return appendParentPath(path, parent.getParent(), max - 1).resolve(parent.getFileName());
@@ -354,10 +376,11 @@ public class FileAccessImpl extends HttpDownloader implements FileAccess {
   @Override
   public void copy(Path source, Path target, FileCopyMode mode, PathCopyListener listener) {
 
-    copy(source, target, mode, listener, null);
+    copy(source, target, mode, listener, null, false);
   }
 
-  private void copy(Path source, Path target, FileCopyMode mode, PathCopyListener listener, IdeProgressBar progressBar) {
+  private void copy(Path source, Path target, FileCopyMode mode, PathCopyListener listener, IdeProgressBar progressBar,
+      boolean preserveSymbolicLinks) {
 
     if (mode.isUseSourceFilename()) {
       // if we want to copy the file or folder "source" to the existing folder "target" in a shell this will copy
@@ -395,30 +418,34 @@ public class FileAccessImpl extends HttpDownloader implements FileAccess {
       delete(target);
     }
     try {
-      copyRecursive(source, target, mode, listener, progressBar);
+      copyRecursive(source, target, mode, listener, progressBar, preserveSymbolicLinks);
     } catch (IOException e) {
       throw new IllegalStateException("Failed to " + operation + " " + source + " to " + target, e);
     }
   }
 
-  private void copyRecursive(Path source, Path target, FileCopyMode mode, PathCopyListener listener, IdeProgressBar progressBar) throws IOException {
+  private void copyRecursive(Path source, Path target, FileCopyMode mode, PathCopyListener listener, IdeProgressBar progressBar,
+      boolean preserveSymbolicLinks) throws IOException {
 
-    if (Files.isDirectory(source)) {
+    boolean symbolicLink = preserveSymbolicLinks && Files.isSymbolicLink(source);
+    if (!symbolicLink && Files.isDirectory(source)) {
       mkdirs(target);
       try (Stream<Path> childStream = Files.list(source)) {
         Iterator<Path> iterator = childStream.iterator();
         while (iterator.hasNext()) {
           Path child = iterator.next();
-          copyRecursive(child, target.resolve(child.getFileName().toString()), mode, listener, progressBar);
+          copyRecursive(child, target.resolve(child.getFileName().toString()), mode, listener, progressBar, preserveSymbolicLinks);
         }
       }
       listener.onCopy(source, target, true);
-    } else if (Files.exists(source)) {
+    } else if (symbolicLink || Files.exists(source)) {
       if (mode.isOverride()) {
         delete(target);
       }
       LOG.trace("Starting to {} {} to {}", mode.getOperation(), source, target);
-      if (progressBar == null) {
+      if (symbolicLink) {
+        Files.copy(source, target, LinkOption.NOFOLLOW_LINKS);
+      } else if (progressBar == null) {
         Files.copy(source, target);
       } else {
         copyFileBytes(source, target, progressBar);
@@ -1020,18 +1047,28 @@ public class FileAccessImpl extends HttpDownloader implements FileAccess {
 
     Path mountPath = this.context.getIdeHome().resolve(IdeContext.FOLDER_UPDATES).resolve(IdeContext.FOLDER_VOLUME);
     mkdirs(mountPath);
-    ProcessContext pc = this.context.newProcess();
-    pc.executable("hdiutil");
-    pc.addArgs("attach", "-quiet", "-nobrowse", "-mountpoint", mountPath, file);
-    pc.run();
-    Path appPath = findFirst(mountPath, p -> p.getFileName().toString().endsWith(".app"), false);
-    if (appPath == null) {
-      throw new IllegalStateException("Failed to unpack DMG as no MacOS *.app was found in file " + file);
-    }
+    boolean mounted = false;
+    try {
+      ProcessContext pc = this.context.newProcess();
+      pc.executable("hdiutil");
+      pc.addArgs("attach", "-quiet", "-nobrowse", "-mountpoint", mountPath, file);
+      pc.run();
+      mounted = true;
+      Path appPath = findFirst(mountPath, p -> p.getFileName().toString().endsWith(".app"), false);
+      if (appPath == null) {
+        throw new IllegalStateException("Failed to unpack DMG as no MacOS *.app was found in file " + file);
+      }
 
-    copyWithProgressBar(appPath, targetDir, FileCopyMode.COPY_TREE_OVERRIDE_TREE);
-    pc.addArgs("detach", "-force", mountPath);
-    pc.run();
+      copyWithProgressBar(appPath, targetDir, FileCopyMode.COPY_TREE_OVERRIDE_TREE, true);
+    } finally {
+      if (mounted) {
+        ProcessContext detach = this.context.newProcess();
+        detach.errorHandling(ProcessErrorHandling.LOG_WARNING);
+        detach.executable("hdiutil");
+        detach.addArgs("detach", "-force", mountPath);
+        detach.run(ProcessMode.DEFAULT_SILENT);
+      }
+    }
   }
 
   @Override
@@ -1163,6 +1200,7 @@ public class FileAccessImpl extends HttpDownloader implements FileAccess {
       case NONE -> compressTar(dir, out);
       case GZ -> compressTarGz(dir, out);
       case BZIP2 -> compressTarBzip2(dir, out);
+      case XZ -> compressTarXz(dir, out);
       default -> throw new IllegalArgumentException("Unsupported tar compression: " + tarCompression);
     }
   }
@@ -1186,6 +1224,16 @@ public class FileAccessImpl extends HttpDownloader implements FileAccess {
       compressTarOrThrow(dir, bzip2Out);
     } catch (IOException e) {
       throw new IllegalStateException("Failed to compress directory " + dir + " to tar.bz2 file.", e);
+    }
+  }
+
+  @Override
+  public void compressTarXz(Path dir, OutputStream out) {
+
+    try (XZCompressorOutputStream xzOut = new XZCompressorOutputStream(out)) {
+      compressTarOrThrow(dir, xzOut);
+    } catch (IOException e) {
+      throw new IllegalStateException("Failed to compress directory " + dir + " to tar.xz file.", e);
     }
   }
 
@@ -1244,6 +1292,11 @@ public class FileAccessImpl extends HttpDownloader implements FileAccess {
           zipEntry.setLastAccessTime(none);
           zipEntry.setLastModifiedTime(none);
           zipEntry.setTime(none);
+          // Preserve the Unix mode (incl. the executable bit) like the tar branch above: otherwise the
+          // round-trip through a runtime-built zip silently drops the exec bit on Linux/Mac, and the
+          // extracted launcher (e.g. bin/dart) would no longer be executable.
+          PathPermissions filePermissions = getFilePermissions(child);
+          zipEntry.setUnixMode(filePermissions.toMode());
         }
         out.putArchiveEntry(archiveEntry);
         if (!isDirectory) {
@@ -1451,7 +1504,6 @@ public class FileAccessImpl extends HttpDownloader implements FileAccess {
       return 0;
     }
   }
-
 
   @Override
   public Path findExistingFile(String fileName, List<Path> searchDirs) {

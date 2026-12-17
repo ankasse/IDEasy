@@ -40,7 +40,7 @@ public abstract class PipBasedIdeToolCommandlet extends PipBasedCommandlet imple
   private final PluginManager pluginManager;
 
   /** {@link FlagProperty} to force the reset and reinstallation of plugins as configured in the project settings. */
-  public FlagProperty forcePluginReinstall;
+  public final FlagProperty forcePluginReinstall;
 
   /**
    * The constructor.
@@ -53,12 +53,16 @@ public abstract class PipBasedIdeToolCommandlet extends PipBasedCommandlet imple
     super(context, tool, tags);
     this.workspaceConfigurer = new IdeWorkspaceConfigurer(context, tool);
     this.pluginManager = new PluginManager(context, this);
+    this.forcePluginReinstall = add(new FlagProperty("--force-plugin-reinstall"));
   }
 
+  /**
+   * @return {@code true} if the reset and reinstallation of the plugins is forced for the current run via the {@code --force-plugin-reinstall} flag.
+   */
   @Override
-  protected void initProperties() {
-    this.forcePluginReinstall = add(new FlagProperty("--force-plugin-reinstall"));
-    super.initProperties();
+  public boolean isForcePluginReinstall() {
+
+    return this.forcePluginReinstall.isTrue();
   }
 
   @Override
@@ -87,8 +91,8 @@ public abstract class PipBasedIdeToolCommandlet extends PipBasedCommandlet imple
 
   /**
    * @return the {@link Path} to the python environment the plugins are installed into. Unlike for an {@link AbstractIdeToolCommandlet} this is not a folder
-   *     owned by this tool but the shared python environment (containing {@code site-packages}) that also holds th IDE itself. It must therefore never be
-   *     delted - plugins are removed via {@link #uninstallPlugin(ToolPluginDescriptor)} instead.
+   *     owned by this tool but the shared python environment (containing {@code site-packages}) that also holds the IDE itself. It must therefore never be
+   *     deleted - plugins are removed via {@link #uninstallPlugin(ToolPluginDescriptor)} instead.
    */
   @Override
   public Path getPluginsInstallationPath() {
@@ -102,22 +106,21 @@ public abstract class PipBasedIdeToolCommandlet extends PipBasedCommandlet imple
     super.postInstall(request);
 
     configureWorkspace();
-    if (!request.isAlreadyInstalled() || this.forcePluginReinstall.isTrue()) {
-      this.pluginManager.resetPlugins();
+    if (isPluginPurgeRequired(request)) {
+      this.pluginManager.resetPlugins(request);
     }
-    installPlugins(getPlugins().getPlugins(), request.getProcessContext());
+    installPlugins(getPlugins().getPlugins(), request);
   }
 
   @Override
-  public boolean installPlugin(ToolPluginDescriptor plugin, Step step, ProcessContext pc) {
-    ProcessResult result = runPluginPackageManager(PackageManagerRequest.TYPE_INSTALL, plugin, pc);
+  public boolean installPlugin(ToolPluginDescriptor plugin, Step step, ToolInstallRequest request) {
+    ProcessResult result = runPluginPackageManager(PackageManagerRequest.TYPE_INSTALL, plugin, request);
     if (result.isSuccessful()) {
-      IdeLogLevel.SUCCESS.log(LOG, "Successfully installed plugin: {}", plugin.name());
-      step.success();
+      step.success("Successfully installed plugin: {}", plugin.name());
       return true;
     }
     result.log(IdeLogLevel.DEBUG, IdeLogLevel.ERROR);
-    step.error("Failed to install plugin {} ({}): exit code war {}", plugin.name(), plugin.id(), result.getExitCode());
+    step.error("Failed to install plugin {} ({}): exit code was {}", plugin.name(), plugin.id(), result.getExitCode());
     return false;
   }
 
@@ -128,7 +131,7 @@ public abstract class PipBasedIdeToolCommandlet extends PipBasedCommandlet imple
     ToolInstallRequest request = new ToolInstallRequest(true);
     request.setProcessContext(pc);
     install(request);
-    installPlugin(plugin, step, pc);
+    installPlugin(plugin, step, request);
   }
 
   @Override
@@ -159,18 +162,24 @@ public abstract class PipBasedIdeToolCommandlet extends PipBasedCommandlet imple
    *     {@link PackageManagerRequest#TYPE_UNINSTALL uninstall}).
    * @param plugin the {@link ToolPluginDescriptor} to install or uninstall. Its {@link ToolPluginDescriptor#id() ID} is used as name of the python
    *     package.
-   * @param pc the {@link ProcessContext} to use or {@code null} to create a new one.
+   * @param request the {@link ToolInstallRequest} carrying the {@link com.devonfw.tools.ide.process.ProcessContext} and the real install context for the
+   *     install case, or {@code null} for the uninstall path only (the install path requires a non-{@code null} request).
    * @return the {@link ProcessResult}
    */
-  private ProcessResult runPluginPackageManager(String type, ToolPluginDescriptor plugin, ProcessContext pc) {
+  private ProcessResult runPluginPackageManager(String type, ToolPluginDescriptor plugin, ToolInstallRequest request) {
 
-    PackageManagerRequest request = new PackageManagerRequest(type, plugin.id()).setProcessMode(ProcessMode.DEFAULT_CAPTURE).setProcessContext(pc);
+    PackageManagerRequest pmRequest = new PackageManagerRequest(type, plugin.id()).setProcessMode(ProcessMode.DEFAULT_CAPTURE);
     if (PackageManagerRequest.TYPE_INSTALL.equals(type)) {
+      // the plugin is installed as part of the tool installation, so the package manager install is tracked as a dependency of that tool installation
+      // (the CVE check covers the package manager tools such as pip/uv, not the plugin package itself)
+      pmRequest.setToolInstallRequest(request).setProcessContext(request.getProcessContext());
       String version = plugin.version();
       if ((version != null) && !version.isBlank()) {
-        request.setVersion(VersionIdentifier.of(version));
+        pmRequest.setVersion(VersionIdentifier.ofRequired(version));
       }
+    } else {
+      pmRequest.setProcessContext((request != null) ? request.getProcessContext() : null);
     }
-    return runPackageManager(request);
+    return runPackageManager(pmRequest);
   }
 }

@@ -15,7 +15,7 @@ public enum IdeLogExceptionDetails {
     void format(Throwable error, StringWriter sw) {
 
       try (PrintWriter pw = new PrintWriter(sw)) {
-        error.printStackTrace(pw);
+        error.printStackTrace(pw); // checkstyle:ignore PrintStackTrace - formats the trace into a StringWriter, no console output
       }
     }
   },
@@ -95,7 +95,7 @@ public enum IdeLogExceptionDetails {
   abstract void format(Throwable error, StringWriter sw);
 
   /**
-   * @param level the {@link IdeLogLevel} of the {@link IdeSubLogger}.
+   * @param level the {@link IdeLogLevel} for the console.
    * @param minLogLevel the minimum {@link IdeLogLevel} (threshold).
    * @return the {@link IdeLogExceptionDetails}.
    */
